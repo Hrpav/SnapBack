@@ -1,147 +1,200 @@
-// snapback.cpp
+#include "includes.h"
 
-#include <windows.h>
+namespace
+{
+constexpr UINT WM_SNAPBACK_TOGGLE = WM_APP + 1;
 
-// --- State ---
-static bool  g_isMaximized   = false;
-static RECT  g_floatingRect  = {100, 100, 900, 600}; // default floating rect
-static bool  g_hadFloating   = false;                 // did we start from a real floating pos?
+AppConfig g_config;
+HHOOK g_mouseHook = nullptr;
+HWND g_messageWindow = nullptr;
+std::unordered_map<HWND, RECT> g_savedFloatingRects;
 
-LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+DWORD g_lastClickTick = 0;
+POINT g_lastClickPoint = {};
+HWND g_lastClickWindow = nullptr;
+
+RECT DefaultFloatingRect()
+{
+    RECT rect = {
+        g_config.defaultX,
+        g_config.defaultY,
+        g_config.defaultX + g_config.defaultWidth,
+        g_config.defaultY + g_config.defaultHeight
+    };
+
+    if (!g_config.centerDefaultRestore)
+    {
+        return rect;
+    }
+
+    RECT workArea = {};
+    if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0))
+    {
+        return rect;
+    }
+
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+    rect.left = workArea.left + ((workArea.right - workArea.left) - width) / 2;
+    rect.top = workArea.top + ((workArea.bottom - workArea.top) - height) / 2;
+    rect.right = rect.left + width;
+    rect.bottom = rect.top + height;
+    return rect;
+}
+
+bool ClassNameEquals(HWND hwnd, const std::wstring& expected)
+{
+    wchar_t className[256] = {};
+    GetClassNameW(hwnd, className, static_cast<int>(std::size(className)));
+    return expected == className;
+}
+
+bool IsIgnoredClass(HWND hwnd)
+{
+    return std::any_of(g_config.ignoredClasses.begin(), g_config.ignoredClasses.end(), [&](const std::wstring& ignored) {
+        return ClassNameEquals(hwnd, ignored);
+    });
+}
+
+bool IsSystemWindow(HWND hwnd)
+{
+    if (!g_config.ignoreSystemWindows)
+    {
+        return false;
+    }
+
+    HWND shellWindow = GetShellWindow();
+    if (hwnd == shellWindow || hwnd == GetDesktopWindow())
+    {
+        return true;
+    }
+
+    return IsIgnoredClass(hwnd);
+}
+
+HWND RootWindowFromPoint(POINT point)
+{
+    HWND hwnd = WindowFromPoint(point);
+    if (!hwnd)
+    {
+        return nullptr;
+    }
+
+    return GetAncestor(hwnd, GA_ROOT);
+}
+
+bool IsToggleableWindow(HWND hwnd)
+{
+    if (!hwnd || hwnd == g_messageWindow)
+    {
+        return false;
+    }
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd) || IsSystemWindow(hwnd))
+    {
+        return false;
+    }
+
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CHILD) != 0)
+    {
+        return false;
+    }
+
+    return (style & (WS_CAPTION | WS_THICKFRAME)) != 0;
+}
+
+bool IsConfiguredDoubleClick(HWND hwnd, POINT point, DWORD tick)
+{
+    DWORD doubleClickTime = g_config.doubleClickTimeMs > 0
+        ? static_cast<DWORD>(g_config.doubleClickTimeMs)
+        : GetDoubleClickTime();
+    int tolerance = g_config.doubleClickPixelTolerance > 0
+        ? g_config.doubleClickPixelTolerance
+        : std::max(GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK));
+
+    bool sameWindow = hwnd == g_lastClickWindow;
+    bool fastEnough = g_lastClickTick != 0 && tick - g_lastClickTick <= doubleClickTime;
+    bool closeEnough =
+        std::abs(point.x - g_lastClickPoint.x) <= tolerance &&
+        std::abs(point.y - g_lastClickPoint.y) <= tolerance;
+
+    g_lastClickTick = tick;
+    g_lastClickPoint = point;
+    g_lastClickWindow = hwnd;
+
+    return sameWindow && fastEnough && closeEnough;
+}
+
+void RestoreFloating(HWND hwnd)
+{
+    RECT rect = DefaultFloatingRect();
+    auto saved = g_savedFloatingRects.find(hwnd);
+    if (saved != g_savedFloatingRects.end())
+    {
+        rect = saved->second;
+    }
+
+    ShowWindow(hwnd, SW_RESTORE);
+    SetWindowPos(
+        hwnd,
+        nullptr,
+        rect.left,
+        rect.top,
+        rect.right - rect.left,
+        rect.bottom - rect.top,
+        SWP_NOZORDER | SWP_NOACTIVATE
+    );
+}
+
+void ToggleWindow(HWND hwnd)
+{
+    if (!IsToggleableWindow(hwnd))
+    {
+        return;
+    }
+
+    if (IsZoomed(hwnd))
+    {
+        RestoreFloating(hwnd);
+        return;
+    }
+
+    RECT rect = {};
+    if (GetWindowRect(hwnd, &rect))
+    {
+        g_savedFloatingRects[hwnd] = rect;
+    }
+
+    ShowWindow(hwnd, SW_MAXIMIZE);
+}
+
+LRESULT CALLBACK MouseHookProc(int code, WPARAM wParam, LPARAM lParam)
+{
+    if (code == HC_ACTION && g_config.enabled && wParam == WM_LBUTTONDOWN)
+    {
+        if (!g_config.requireCtrlKey || (GetAsyncKeyState(VK_CONTROL) & 0x8000))
+        {
+            const MSLLHOOKSTRUCT* mouse = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+            HWND target = RootWindowFromPoint(mouse->pt);
+
+            if (IsToggleableWindow(target) && IsConfiguredDoubleClick(target, mouse->pt, GetTickCount()))
+            {
+                g_lastClickTick = 0;
+                PostMessageW(g_messageWindow, WM_SNAPBACK_TOGGLE, reinterpret_cast<WPARAM>(target), 0);
+            }
+        }
+    }
+
+    return CallNextHookEx(g_mouseHook, code, wParam, lParam);
+}
+
+LRESULT CALLBACK MessageWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg)
     {
-    case WM_CREATE:
-    {
-        // Capture initial window rect as floating rect
-        RECT rc;
-        GetWindowRect(hwnd, &rc);
-
-        // Check if we launched already maximized
-        if (IsZoomed(hwnd))
-        {
-            g_isMaximized  = true;
-            g_hadFloating  = false; // no prior floating pos
-        }
-        else
-        {
-            g_floatingRect = rc;
-            g_hadFloating  = true;
-            g_isMaximized  = false;
-        }
+    case WM_SNAPBACK_TOGGLE:
+        ToggleWindow(reinterpret_cast<HWND>(wParam));
         return 0;
-    }
-
-    case WM_LBUTTONDBLCLK:
-    {
-        if (!g_isMaximized)
-        {
-            // --- Save current floating position before maximizing ---
-            RECT rc;
-            GetWindowRect(hwnd, &rc);
-            g_floatingRect = rc;
-            g_hadFloating  = true;
-
-            // Maximize (NOT fullscreen: keeps title bar & taskbar visible)
-            ShowWindow(hwnd, SW_MAXIMIZE);
-            g_isMaximized = true;
-        }
-        else
-        {
-            // --- Restore to floating ---
-            ShowWindow(hwnd, SW_RESTORE);
-
-            if (g_hadFloating)
-            {
-                // Restore to last known floating rect
-                SetWindowPos(
-                    hwnd, nullptr,
-                    g_floatingRect.left,
-                    g_floatingRect.top,
-                    g_floatingRect.right  - g_floatingRect.left,
-                    g_floatingRect.bottom - g_floatingRect.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE
-                );
-            }
-            else
-            {
-                // No prior floating pos → use a sensible default
-                int cx = GetSystemMetrics(SM_CXSCREEN);
-                int cy = GetSystemMetrics(SM_CYSCREEN);
-                int w  = 800, h = 500;
-                SetWindowPos(
-                    hwnd, nullptr,
-                    (cx - w) / 2, (cy - h) / 2, w, h,
-                    SWP_NOZORDER | SWP_NOACTIVATE
-                );
-            }
-
-            g_isMaximized = false;
-        }
-        return 0;
-    }
-
-    // Keep g_isMaximized in sync if the user uses the title bar buttons
-    case WM_SIZE:
-    {
-        if (wParam == SIZE_MAXIMIZED)
-        {
-            g_isMaximized = true;
-        }
-        else if (wParam == SIZE_RESTORED)
-        {
-            // Only count as "floating" if it was us who restored it,
-            // or the user dragged the window manually.
-            if (g_isMaximized)
-            {
-                // Restored via title-bar button — save current rect next time
-                g_isMaximized = false;
-            }
-        }
-        return 0;
-    }
-
-    // Also track when user manually moves/resizes the window
-    case WM_EXITSIZEMOVE:
-    {
-        if (!IsZoomed(hwnd))
-        {
-            RECT rc;
-            GetWindowRect(hwnd, &rc);
-            g_floatingRect = rc;
-            g_hadFloating  = true;
-        }
-        return 0;
-    }
-
-    case WM_PAINT:
-    {
-        PAINTSTRUCT ps;
-        HDC hdc = BeginPaint(hwnd, &ps);
-
-        // Fill background
-        RECT clientRc;
-        GetClientRect(hwnd, &clientRc);
-        HBRUSH bg = CreateSolidBrush(RGB(30, 30, 30));
-        FillRect(hdc, &clientRc, bg);
-        DeleteObject(bg);
-
-        // Draw instructions
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, RGB(200, 200, 200));
-
-        const wchar_t* line1 = L"Double-click anywhere to toggle Maximized / Floating";
-        const wchar_t* line2 = L"(Uses SW_MAXIMIZE — keeps taskbar visible, not F11 fullscreen)";
-
-        RECT r1 = clientRc; r1.top = clientRc.bottom / 2 - 30;
-        RECT r2 = clientRc; r2.top = clientRc.bottom / 2 + 5;
-
-        DrawTextW(hdc, line1, -1, &r1, DT_CENTER | DT_SINGLELINE);
-        DrawTextW(hdc, line2, -1, &r2, DT_CENTER | DT_SINGLELINE);
-
-        EndPaint(hwnd, &ps);
-        return 0;
-    }
 
     case WM_DESTROY:
         PostQuitMessage(0);
@@ -152,53 +205,84 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
 }
 
-int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow)
+HWND CreateMessageWindow(HINSTANCE instance)
 {
-    // Register window class — must have CS_DBLCLKS to receive WM_LBUTTONDBLCLK
-    WNDCLASSEXW wc      = {};
-    wc.cbSize           = sizeof(wc);
-    wc.style            = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS; // <-- key flag!
-    wc.lpfnWndProc      = WndProc;
-    wc.hInstance        = hInstance;
-    wc.hCursor          = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground    = (HBRUSH)(COLOR_WINDOW + 1);
-    wc.lpszClassName    = L"DblClickToggleWnd";
-    wc.hIcon            = LoadIcon(nullptr, IDI_APPLICATION);
-    wc.hIconSm          = LoadIcon(nullptr, IDI_APPLICATION);
+    WNDCLASSEXW windowClass = {};
+    windowClass.cbSize = sizeof(windowClass);
+    windowClass.lpfnWndProc = MessageWndProc;
+    windowClass.hInstance = instance;
+    windowClass.lpszClassName = L"SnapBackHiddenMessageWindow";
 
-    if (!RegisterClassExW(&wc))
+    if (!RegisterClassExW(&windowClass))
     {
-        MessageBoxW(nullptr, L"RegisterClassEx failed!", L"Error", MB_ICONERROR);
-        return 1;
+        return nullptr;
     }
 
-    // Create window at a nice floating default position
-    HWND hwnd = CreateWindowExW(
+    return CreateWindowExW(
         0,
-        L"DblClickToggleWnd",
-        L"Double-Click Maximizer",
-        WS_OVERLAPPEDWINDOW,
-        100, 100, 800, 500,
-        nullptr, nullptr,
-        hInstance, nullptr
+        windowClass.lpszClassName,
+        L"SnapBack",
+        0,
+        0, 0, 0, 0,
+        HWND_MESSAGE,
+        nullptr,
+        instance,
+        nullptr
     );
+}
+}
 
-    if (!hwnd)
+int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int)
+{
+    g_config = LoadConfig();
+
+    HANDLE singleInstanceMutex = nullptr;
+    if (g_config.singleInstance)
     {
-        MessageBoxW(nullptr, L"CreateWindowEx failed!", L"Error", MB_ICONERROR);
+        singleInstanceMutex = CreateMutexW(nullptr, TRUE, L"Local\\SnapBackSingleInstance");
+        if (!singleInstanceMutex || GetLastError() == ERROR_ALREADY_EXISTS)
+        {
+            if (singleInstanceMutex)
+            {
+                CloseHandle(singleInstanceMutex);
+            }
+            return 0;
+        }
+    }
+
+    g_messageWindow = CreateMessageWindow(instance);
+    if (!g_messageWindow)
+    {
+        if (singleInstanceMutex)
+        {
+            CloseHandle(singleInstanceMutex);
+        }
         return 1;
     }
 
-    ShowWindow(hwnd, nCmdShow);
-    UpdateWindow(hwnd);
+    g_mouseHook = SetWindowsHookExW(WH_MOUSE_LL, MouseHookProc, instance, 0);
+    if (!g_mouseHook)
+    {
+        DestroyWindow(g_messageWindow);
+        if (singleInstanceMutex)
+        {
+            CloseHandle(singleInstanceMutex);
+        }
+        return 1;
+    }
 
-    // Standard message loop
-    MSG msg;
+    MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0))
     {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
-    return (int)msg.wParam;
+    UnhookWindowsHookEx(g_mouseHook);
+    if (singleInstanceMutex)
+    {
+        CloseHandle(singleInstanceMutex);
+    }
+
+    return static_cast<int>(msg.wParam);
 }
